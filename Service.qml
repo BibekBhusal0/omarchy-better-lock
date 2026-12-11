@@ -4,6 +4,8 @@ import Quickshell.Io
 import Quickshell.Services.Pam
 import Quickshell.Wayland
 import qs.Commons
+import qs.Commons as Commons
+import "FingerprintModel.js" as FingerprintModel
 
 Item {
   id: root
@@ -36,6 +38,33 @@ Item {
 
   property string timeFormat: setting("timeFormat", "hh:mm AP")
   property string dateFormat: setting("dateFormat", "dddd, MMMM d")
+  property bool showKeyboardLayout: boolSetting("showKeyboardLayout", true)
+  property bool showCapsLock: boolSetting("showCapsLock", true)
+  property bool showMedia: boolSetting("showMedia", true)
+  property bool showForgotPassword: boolSetting("showForgotPassword", true)
+  property bool allowFingerprint: boolSetting("allowFingerprint", true)
+  property real screenOffSeconds: numberSetting("screenOffSeconds", 5, 0, 86400)
+  property real suspendSeconds: numberSetting("suspendSeconds", 0, 0, 86400)
+  property real forgotPasswordScreenOffSeconds: numberSetting("forgotPasswordScreenOffSeconds", 3.5, 0, 86400)
+  onScreenOffSecondsChanged: if (lockRequested)
+    armBlankTimer()
+  onSuspendSecondsChanged: if (lockRequested)
+    armBlankTimer()
+  property real backgroundDim: numberSetting("backgroundDim", 0.35, 0, 1)
+  property real backgroundBlur: numberSetting("backgroundBlur", 1.0, 0, 1)
+  property int backgroundBlurMax: Math.round(numberSetting("backgroundBlurMax", 128, 0, 128))
+  property real backgroundBlurMultiplier: numberSetting("backgroundBlurMultiplier", 1.6, 0, 2)
+  property string language: textSetting("language", "auto")
+  onAllowFingerprintChanged: {
+    if (allowFingerprint) {
+      refreshFingerprintStatus();
+    } else {
+      fingerprintRetryTimer.stop();
+      if (fingerprintPam.active)
+        fingerprintPam.abort();
+      setFingerprintConfigured(false);
+    }
+  }
 
   property bool lockRequested: false
   property bool pendingSessionLock: false
@@ -43,20 +72,41 @@ Item {
   property bool fingerprintAuthenticating: false
   property bool passwordPamConfigured: false
   property bool fingerprintConfigured: false
+  property int fingerprintUnreachedStreak: 0
+  property bool fingerprintAttemptReachedDevice: false
+  property bool fingerprintAttemptFastError: false
+  property double fingerprintAttemptPromptedAtMs: 0
+  property double fingerprintLastNudgeMs: 0
+  property double fingerprintLastSettleMs: 0
+  property double fingerprintResumedAtMs: 0
+  property int fingerprintProbeStreak: 0
+  property bool fingerprintPaused: false
+  property bool fingerprintSleptWhilePaused: false
+  property double fingerprintRetryDueMs: 0
+  property int fingerprintRetryBackoffMs: 0
+  property int knownScreenCount: 0
   property bool previewVisible: false
   property string enteredPassword: ""
   property string pendingPassword: ""
   property string failureMessage: ""
   property int failedAttempts: 0
   property string backgroundPath: ""
+  property string videoPosterPath: ""
   property int backgroundVersion: 0
+  property string backgroundSignature: ""
   property string lastEvent: "init"
   property string lastEventAt: ""
+  readonly property bool videoBackground: Util.isVideoPath(backgroundPath)
   property bool strandedLock: false
   property bool strandedLockResolved: false
 
   readonly property bool locked: lockRequested || sessionLock.locked || sessionLock.secure
+
+  function currentlyLocked() {
+    return lockRequested || sessionLock.locked || sessionLock.secure;
+  }
   readonly property bool authenticating: authenticatingPassword || fingerprintAuthenticating
+  readonly property bool fingerprintUnavailable: FingerprintModel.isUnavailable(fingerprintProbeStreak) || (fingerprintConfigured && (!fingerprintAttemptReachedDevice || fingerprintAttemptFastError) && FingerprintModel.isUnavailable(fingerprintUnreachedStreak))
 
   property var fileConfig: ({})
   function parseFileConfig(raw) {
@@ -70,6 +120,26 @@ Item {
   function setting(key, fallback) {
     var value = root.fileConfig ? root.fileConfig[key] : undefined;
     return value === undefined || value === null ? fallback : value;
+  }
+  function boolSetting(key, fallback) {
+    var value = root.setting(key, undefined);
+    if (value === undefined)
+      return fallback;
+    if (value === true || value === "true" || value === 1 || value === "1")
+      return true;
+    if (value === false || value === "false" || value === 0 || value === "0")
+      return false;
+    return fallback;
+  }
+  function numberSetting(key, fallback, min, max) {
+    var value = Number(root.setting(key, fallback));
+    if (!isFinite(value))
+      return fallback;
+    return Math.min(max, Math.max(min, value));
+  }
+  function textSetting(key, fallback) {
+    var value = root.setting(key, fallback);
+    return typeof value === "string" ? value : fallback;
   }
   property int maxConfigBytes: 65536
   property int configTimeoutMs: 5000
@@ -223,8 +293,7 @@ Item {
   function killProc(proc) {
     try {
       proc.signal(9);
-    } catch (e) {
-    }
+    } catch (e) {}
     proc.running = false;
   }
 
@@ -258,6 +327,10 @@ Item {
   }
 
   function refreshFingerprintStatus() {
+    if (!root.allowFingerprint) {
+      setFingerprintConfigured(false);
+      return;
+    }
     if (!root.fingerprintPamFile || root.loginName === "" || fingerprintListProc.running) {
       if (!root.fingerprintPamFile || root.loginName === "")
         setFingerprintConfigured(false);
@@ -273,7 +346,7 @@ Item {
   }
 
   function setFingerprintConfigured(on) {
-    root.fingerprintConfigured = on === true;
+    root.fingerprintConfigured = root.allowFingerprint && on === true;
     if (root.lockRequested && root.fingerprintConfigured)
       root.startFingerprint();
     else if (!root.fingerprintConfigured && fingerprintPam.active)
@@ -311,9 +384,9 @@ Item {
     logEvent("lock-requested");
     queueSessionLock();
     Qt.callLater(function () {
-        root.refreshBackground();
-        root.refreshFingerprintStatus();
-      });
+      root.refreshBackground();
+      root.refreshFingerprintStatus();
+    });
     return true;
   }
 
@@ -326,6 +399,7 @@ Item {
     pendingSessionLockTimer.stop();
     resetAuthenticationState();
     idleBlankTimer.stop();
+    idleSuspendTimer.stop();
     sessionLock.locked = false;
     logEvent("unlocked");
     runWake();
@@ -333,7 +407,14 @@ Item {
 
   function armBlankTimer() {
     idleBlankTimer.armedAt = Date.now();
-    idleBlankTimer.restart();
+    idleBlankTimer.stop();
+    idleSuspendTimer.stop();
+    if (screenOffSeconds > 0)
+      idleBlankTimer.start();
+    if (suspendSeconds > 0) {
+      idleSuspendTimer.armedAt = idleBlankTimer.armedAt;
+      idleSuspendTimer.start();
+    }
   }
 
   function runWake() {
@@ -411,7 +492,7 @@ Item {
   }
 
   function startFingerprint() {
-    if (!lockRequested || !sessionLock.secure || !fingerprintConfigured)
+    if (!lockRequested || !sessionLock.secure || !allowFingerprint || !fingerprintConfigured)
       return;
     if (fingerprintPam.active || fingerprintAuthenticating)
       return;
@@ -423,7 +504,7 @@ Item {
 
   function handleFingerprintFinished(result) {
     fingerprintAuthenticating = false;
-    if (!lockRequested)
+    if (!allowFingerprint || !lockRequested)
       return;
     if (result === PamResult.Success) {
       finishUnlock();
@@ -466,7 +547,7 @@ Item {
 
     WlSessionLockSurface {
       id: lockSurface
-      color: Color.background
+      color: Commons.Color.background
 
       LockView {
         id: lockView
@@ -483,6 +564,16 @@ Item {
         userName: root.userName
         timeFormat: root.timeFormat
         dateFormat: root.dateFormat
+        showKeyboardLayout: root.showKeyboardLayout
+        showCapsLock: root.showCapsLock
+        showMedia: root.showMedia
+        showForgotPassword: root.showForgotPassword
+        language: root.language
+        forgotPasswordScreenOffSeconds: root.forgotPasswordScreenOffSeconds
+        backgroundDim: root.backgroundDim
+        backgroundBlur: root.backgroundBlur
+        backgroundBlurMax: root.backgroundBlurMax
+        backgroundBlurMultiplier: root.backgroundBlurMultiplier
         onPasswordTextEdited: function (password) {
           root.enteredPassword = password;
         }
@@ -528,6 +619,16 @@ Item {
       userName: root.userName
       timeFormat: root.timeFormat
       dateFormat: root.dateFormat
+      showKeyboardLayout: root.showKeyboardLayout
+      showCapsLock: root.showCapsLock
+      showMedia: root.showMedia
+      showForgotPassword: root.showForgotPassword
+      language: root.language
+      forgotPasswordScreenOffSeconds: root.forgotPasswordScreenOffSeconds
+      backgroundDim: root.backgroundDim
+      backgroundBlur: root.backgroundBlur
+      backgroundBlurMax: root.backgroundBlurMax
+      backgroundBlurMultiplier: root.backgroundBlurMultiplier
       onWakeRequested: root.runWake()
       onSleepRequested: root.runBlank()
       onShutdownRequested: root.requestShutdown()
@@ -904,7 +1005,7 @@ Item {
 
   Timer {
     id: idleBlankTimer
-    interval: 5000
+    interval: Math.max(1, Math.round(root.screenOffSeconds * 1000))
     repeat: false
     property double armedAt: 0
     onTriggered: {
@@ -912,8 +1013,23 @@ Item {
         root.armBlankTimer();
         return;
       }
-      if (root.lockRequested && !root.authenticatingPassword)
+      if (root.screenOffSeconds > 0 && root.lockRequested && !root.authenticatingPassword)
         root.runBlank();
+    }
+  }
+
+  Timer {
+    id: idleSuspendTimer
+    interval: Math.max(1, Math.round(root.suspendSeconds * 1000))
+    repeat: false
+    property double armedAt: 0
+    onTriggered: {
+      if (Date.now() - armedAt > interval + 2000) {
+        root.armBlankTimer();
+        return;
+      }
+      if (root.suspendSeconds > 0 && root.lockRequested && sessionLock.secure && !root.authenticatingPassword)
+        root.requestSuspend();
     }
   }
 
@@ -962,10 +1078,12 @@ Item {
   onAuthenticatingPasswordChanged: {
     if (!lockRequested)
       return;
-    if (authenticatingPassword)
+    if (authenticatingPassword) {
       idleBlankTimer.stop();
-    else
+      idleSuspendTimer.stop();
+    } else {
       armBlankTimer();
+    }
   }
 
   FileView {
@@ -1025,18 +1143,18 @@ Item {
 
     function status(): string {
       return JSON.stringify({
-          "locked": root.locked,
-          "requested": root.lockRequested,
-          "pending": root.pendingSessionLock,
-          "sessionLocked": sessionLock.locked,
-          "secure": sessionLock.secure,
-          "realScreens": root.realScreenCount(),
-          "passwordPam": root.passwordPamConfigured,
-          "fingerprint": root.fingerprintConfigured,
-          "authenticating": root.authenticating,
-          "lastEvent": root.lastEvent,
-          "lastEventAt": root.lastEventAt
-        });
+        "locked": root.locked,
+        "requested": root.lockRequested,
+        "pending": root.pendingSessionLock,
+        "sessionLocked": sessionLock.locked,
+        "secure": sessionLock.secure,
+        "realScreens": root.realScreenCount(),
+        "passwordPam": root.passwordPamConfigured,
+        "fingerprint": root.fingerprintConfigured,
+        "authenticating": root.authenticating,
+        "lastEvent": root.lastEvent,
+        "lastEventAt": root.lastEventAt
+      });
     }
 
     function preview(): string {
